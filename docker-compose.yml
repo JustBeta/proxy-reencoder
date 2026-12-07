@@ -1,0 +1,10 @@
+services:
+  iptv-proxy:
+    container_name: iptv-proxy
+    image: iptv-transcode-proxy:latest
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - UPSTREAM_URL=http://192.168.0.37:8901
+      - MAX_STREAMS=4
