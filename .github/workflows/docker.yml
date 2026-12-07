@@ -19,4 +19,4 @@ jobs:
         with:
           context: .
           push: true
-          tags: ghcr.io/justbeta/technitium-dyndns:latest
+          tags: ghcr.io/justbeta/proxy-reencoder:latest
