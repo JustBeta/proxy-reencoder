@@ -19,23 +19,7 @@ const COPY_MODE = (process.env.COPY_MODE || "false").toLowerCase() === "true";
 const FIX_IN = ["-err_detect", "ignore_err", "-fflags", "+discardcorrupt+genpts",
                 "-avoid_negative_ts", "make_zero"];
 
-// Codecs : copie sans réencodage, ou réencodage SD
-function codecArgs() {
-    if (COPY_MODE) return ["-c", "copy", "-max_interleave_delta", "0"];
-    return [
-        "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
-        "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
-        "-g", "50", "-keyint_min", "25", "-sc_threshold", "0", "-bf", "0", "-refs", "1",
-        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`
-    ];
-}
-
-// Options du conteneur de sortie
-function muxArgs(isTs) {
-    return isTs
-        ? ["-f", "mpegts", ...(COPY_MODE ? ["-mpegts_flags", "+resend_headers", "-muxdelay", "0"] : [])]
-        : ["-f", "matroska"];
-}
+const COPY_ARGS = ["-c", "copy"];
 
 // -------------------- Configuration routage par extension --------------------
 // Extensions traitées par le proxy (sinon 415 Unsupported Media Type)
@@ -99,9 +83,10 @@ function ffprobeDuration(url) {
 function captureHeader(url) {
     return new Promise((resolve, reject) => {
         const args = ["-y", "-i", url, "-t", "2",
+            ...(COPY_MODE ? COPY_ARGS : [
             "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
             "-c:v", "libx264", "-preset", "veryfast", "-b:v", `${SD_VIDEO_KBPS}k`,
-            "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`,
+            "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`]),
             "-f", "matroska", "pipe:1"];
         const ff = spawn(FFMPEG, args);
         const chunks = [];
@@ -301,11 +286,13 @@ async function startFFmpegLive(sourceUrl, timestamp, clientKey, res) {
         "-probesize", "200000",
         "-analyzeduration", "200000",
         "-ss", timestamp.toFixed(3),
+        ...(COPY_MODE ? FIX_IN : []),
         "-i", sourceUrl,
         "-map", "0:v:0", "-map", "0:a?",
+        ...(COPY_MODE ? COPY_ARGS : [
         "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
         "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
-        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`,
+        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`]),
         "-output_ts_offset", timestamp.toFixed(3),
         "-f", "matroska", "pipe:1"
     ];
@@ -393,11 +380,18 @@ function handleGenericReencode(req, res, sourceUrl, id, outputFmt) {
 
     const args = [
         "-hide_banner", "-loglevel", "warning",
-        ...FIX_IN,
+        "-err_detect", "ignore_err",
+        "-fflags", "+discardcorrupt+genpts",
+        "-avoid_negative_ts", "make_zero",
         "-i", sourceUrl,
         "-map", "0:v:0", "-map", "0:a?",
-        ...codecArgs(),
-        ...muxArgs(isTs), "pipe:1"
+        ...(COPY_MODE ? COPY_ARGS : [
+        "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
+        "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
+        "-g", "50", "-keyint_min", "25", "-sc_threshold", "0",
+        "-bf", "0", "-refs", "1",
+        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`]),
+        "-f", isTs ? "mpegts" : "matroska", "pipe:1"
     ];
     log(id, "FFMPEG GENERIC ARGS", args.join(" "));
 
@@ -417,17 +411,6 @@ async function getOrBuildSeekableMeta(sourceUrl) {
     const duration = await ffprobeDuration(sourceUrl);
     let virtualSize = Math.round(((SD_VIDEO_KBPS + SD_AUDIO_KBPS) * 1000 / 8) * duration);
 
-    // En mode copie, la taille virtuelle = taille du fichier source (plus fiable qu'une estimation par débit)
-    if (COPY_MODE) {
-        const size = await new Promise(resolve => {
-            const proto = sourceUrl.startsWith("https") ? require("https") : require("http");
-            proto.request(sourceUrl, { method: "HEAD" }, r => resolve(parseInt(r.headers["content-length"], 10) || 0))
-                 .on("error", () => resolve(0))
-                 .end();
-        });
-        if (size) virtualSize = size;
-    }
-
     const meta = { duration, virtualSize };
     cache.set(sourceUrl, meta);
     log("SEEKABLE META", sourceUrl, `duration=${duration} virtualSize=${virtualSize}`);
@@ -444,14 +427,17 @@ function startSeekableFFmpeg(sourceUrl, timestamp, outputFmt, clientKey, res, id
 
     const args = [
         "-hide_banner", "-loglevel", "warning",
-        "-probesize", "5000000", "-analyzeduration", "5000000",
+        "-probesize", "200000", "-analyzeduration", "200000",
         "-ss", timestamp.toFixed(3),
-        ...FIX_IN,
+        ...(COPY_MODE ? FIX_IN : []),
         "-i", sourceUrl,
         "-map", "0:v:0", "-map", "0:a?",
-        ...codecArgs(),
-        ...(COPY_MODE ? [] : ["-output_ts_offset", timestamp.toFixed(3)]),
-        ...muxArgs(isTs), "pipe:1"
+        ...(COPY_MODE ? COPY_ARGS : [
+        "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
+        "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
+        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`]),
+        "-output_ts_offset", timestamp.toFixed(3),
+        "-f", isTs ? "mpegts" : "matroska", "pipe:1"
     ];
     log(id, "SEEKABLE FFMPEG START", `fmt=${outputFmt}`, `ts=${timestamp.toFixed(1)}s`, `copy=${COPY_MODE}`);
     log(id, "SEEKABLE FFMPEG ARGS", args.join(" "));
@@ -523,11 +509,11 @@ async function handleConnection(req, res) {
     const isMkvWithoutNativePipeline = ext === "mkv" && !MKV_NATIVE_PIPELINE;
     const wantsTsOutput = forcedFmt
         ? forcedFmt === "ts"
-        : (CONVERT_TO_TS.includes(ext) || isLive || isMkvWithoutNativePipeline || (COPY_MODE && ext === "mkv"));
+        : (CONVERT_TO_TS.includes(ext) || isLive || isMkvWithoutNativePipeline);
 
-    // -------- Détection résolution (sautée pour les flux live et en mode copie) --------
+    // -------- Détection résolution (sautée pour les flux live) --------
     let format = null;
-    if (!isLive && !COPY_MODE) {
+    if (!isLive) {
         try {
             format = await getOrProbeFormat(sourceUrl);
             log(id, "PROBE RESOLUTION", JSON.stringify(format));
@@ -536,12 +522,12 @@ async function handleConnection(req, res) {
         }
     }
 
-    if (!COPY_MODE && format && format.height && format.height <= SD_HEIGHT) {
+    if (format && format.height && format.height <= SD_HEIGHT) {
         return proxyTransparent(req, res, sourceUrl);
     }
 
     // -------- Pipeline MKV natif (header dynamique + Cues/SeekHead) --------
-    if (ext === "mkv" && MKV_NATIVE_PIPELINE && !COPY_MODE && !forcedFmt) {
+    if (ext === "mkv" && MKV_NATIVE_PIPELINE && !forcedFmt) {
         let meta;
         try { meta = await getOrBuildMeta(sourceUrl); }
         catch (e) { log(id, "META ERROR", e.message); res.writeHead(502); res.end(); return; }
