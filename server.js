@@ -1,271 +1,626 @@
-const express = require("express");
-const { spawn } = require("child_process");
 const http = require("http");
-const https = require("https");
+const { spawn } = require("child_process");
 
-// --- Horodatage automatique sur chaque ligne de log (console.log/warn/error) ---
-function timestamp() {
-    const d = new Date();
-    const pad = (n, len = 2) => String(n).padStart(len, "0");
-    return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(), 3)}`;
+const LISTEN_PORT = Number(process.env.LISTEN_PORT || 8080);
+const SOURCE_URL = process.env.SOURCE_URL || "http://192.168.0.37:8901";
+const FFMPEG = process.env.FFMPEG || "ffmpeg";
+const FFPROBE = process.env.FFPROBE || "ffprobe";
+
+const SD_WIDTH = Number(process.env.SD_WIDTH || 720);
+const SD_HEIGHT = Number(process.env.SD_HEIGHT || 576);
+const SD_VIDEO_KBPS = Number(process.env.SD_VIDEO_KBPS || 1500);
+const SD_AUDIO_KBPS = Number(process.env.SD_AUDIO_KBPS || 128);
+
+// -------------------- Configuration routage par extension --------------------
+// Extensions traitées par le proxy (sinon 415 Unsupported Media Type)
+const HANDLED_EXTENSIONS = (process.env.HANDLED_EXTENSIONS || "mkv,mp4,avi,mov,webm,ts")
+    .split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+
+// Extensions dont la sortie réencodée doit être en TS (au lieu de matroska)
+const CONVERT_TO_TS = (process.env.CONVERT_TO_TS || "mp4,avi,mov,webm")
+    .split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+
+// Extensions traitées comme "flux live" : pas de détection de résolution, réencodage direct
+const LIVE_EXTENSIONS = (process.env.LIVE_EXTENSIONS || "ts")
+    .split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+
+// MKV garde son pipeline dédié (header dynamique + Cues/SeekHead proxifiées) tant que true.
+// Passer à false pour forcer les .mkv à suivre CONVERT_TO_TS comme les autres formats.
+const MKV_NATIVE_PIPELINE = (process.env.MKV_NATIVE_PIPELINE || "true").toLowerCase() === "true";
+
+// Nombre de sessions ffmpeg simultanées max (0 = illimité)
+const MAX_CONCURRENT_SESSIONS = Number(process.env.MAX_CONCURRENT_SESSIONS || 0);
+
+const CLUSTER_ID = Buffer.from([0x1f, 0x43, 0xb6, 0x75]);
+const CUES_ID    = Buffer.from([0x1c, 0x53, 0xbb, 0x6b]);
+const DURATION_ID = Buffer.from([0x44, 0x89]);
+
+function log(...a) { console.log(new Date().toISOString(), ...a); }
+
+function buildSourceUrl(clientUrl) {
+    const source = new URL(SOURCE_URL);
+    const incoming = new URL(clientUrl, `http://${source.host}`);
+    source.pathname = incoming.pathname;
+    source.search = incoming.search;
+    return source.toString();
 }
-["log", "warn", "error"].forEach((level) => {
-    const original = console[level].bind(console);
-    console[level] = (...args) => original(`[${timestamp()}]`, ...args);
-});
 
-const app = express();
-const PORT = process.env.PORT || 3000;
-const UPSTREAM_URL = process.env.UPSTREAM_URL;
-const MAX_STREAMS = parseInt(process.env.MAX_STREAMS || "2");
+function findBytes(buf, seq, from = 0) { return buf.indexOf(seq, from); }
 
-if (!UPSTREAM_URL) {
-    console.error("[FATAL] La variable d'environnement UPSTREAM_URL n'est pas définie.");
-    process.exit(1);
+function getExtension(url) {
+    const clean = url.split("?")[0];
+    const idx = clean.lastIndexOf(".");
+    return idx === -1 ? "" : clean.slice(idx + 1).toLowerCase();
 }
 
-// --- Détermine si une URL correspond à un flux vidéo à réencoder ---
-// Par défaut : chemins commençant par /m3u-stream/ (mp4, mkv, ts...) ou /live/ (ts).
-// Ancré en DÉBUT d'URL avec ^ pour ne pas confondre /live/... (vrai flux)
-// avec /resource/live/.../logo (une simple image).
-// Surchargeable sans rebuild via la variable d'environnement VIDEO_PATH_REGEX.
-const VIDEO_PATH_PATTERN = process.env.VIDEO_PATH_REGEX ||  "^\\/(live|movie|series|timeshift|m3u-stream|hls)\\/";
-const videoPathRegex = new RegExp(VIDEO_PATH_PATTERN, "i");
-
-function isVideoStream(url) {
-    return videoPathRegex.test(url);
+// -------------------- ffprobe / capture (pipeline MKV natif) --------------------
+function ffprobeDuration(url) {
+    return new Promise((resolve, reject) => {
+        const p = spawn(FFPROBE, ["-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", url]);
+        let out = "";
+        p.stdout.on("data", d => out += d);
+        p.on("close", code => {
+            const v = parseFloat(out.trim());
+            if (code === 0 && isFinite(v)) resolve(v);
+            else reject(new Error("ffprobe échec"));
+        });
+        p.on("error", reject);
+    });
 }
 
-let activeStreams = 0;
-let requestCounter = 0;
+// Capture 2s en SD -> on ne garde que ce qui précède le premier Cluster.
+function captureHeader(url) {
+    return new Promise((resolve, reject) => {
+        const args = ["-y", "-i", url, "-t", "2",
+            "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
+            "-c:v", "libx264", "-preset", "veryfast", "-b:v", `${SD_VIDEO_KBPS}k`,
+            "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`,
+            "-f", "matroska", "pipe:1"];
+        const ff = spawn(FFMPEG, args);
+        const chunks = [];
+        ff.stdout.on("data", d => chunks.push(d));
+        ff.on("close", code => {
+            const buf = Buffer.concat(chunks);
+            const idx = findBytes(buf, CLUSTER_ID);
+            if (idx === -1) return reject(new Error("Cluster introuvable dans la capture"));
+            resolve(buf.subarray(0, idx));
+        });
+        ff.on("error", reject);
+    });
+}
 
-// --- Paramètres ffmpeg configurables sans rebuild ---
-const FFMPEG_CONFIG = {
-    loglevel:   process.env.FFMPEG_LOGLEVEL   || "warning",
-    scale:      process.env.FFMPEG_SCALE      || "-2:480",
-    preset:     process.env.FFMPEG_PRESET     || "ultrafast",
-    tune:       process.env.FFMPEG_TUNE       || "zerolatency",
-    gop:        process.env.FFMPEG_GOP        || "30",
-    videoBitrate:    process.env.FFMPEG_VIDEO_BITRATE    || "600k",
-    videoMaxrate:    process.env.FFMPEG_VIDEO_MAXRATE    || "700k",
-    videoBufsize:    process.env.FFMPEG_VIDEO_BUFSIZE    || "700k",
-    audioCodec: process.env.FFMPEG_AUDIO_CODEC || "aac",
-    audioBitrate:    process.env.FFMPEG_AUDIO_BITRATE    || "96k",
-    audioRate:  process.env.FFMPEG_AUDIO_RATE  || "44100",
-    extraInputArgs:  process.env.FFMPEG_EXTRA_INPUT_ARGS  || "-fflags nobuffer -flags low_delay",
-    extraOutputArgs: process.env.FFMPEG_EXTRA_OUTPUT_ARGS || ""
-};
+function patchDuration(header, durationSec, timecodeScaleNs = 1000000) {
+    const idx = findBytes(header, DURATION_ID);
+    if (idx === -1) return header;
+    const size = header[idx + 2] & 0x7F;
+    const out = Buffer.from(header);
+    const ticks = (durationSec * 1e9) / timecodeScaleNs;
+    if (size === 8) out.writeDoubleBE(ticks, idx + 3);
+    else if (size === 4) out.writeFloatBE(ticks, idx + 3);
+    return out;
+}
 
-function buildFfmpegArgs(sourceUrl) {
+function locateSegmentSizeField(buf) {
+    const SEGMENT_ID = Buffer.from([0x18, 0x53, 0x80, 0x67]);
+    const idx = findBytes(buf, SEGMENT_ID);
+    if (idx === -1) throw new Error("Segment introuvable");
+    const sizeFieldStart = idx + 4;
+    const sizeByte = buf[sizeFieldStart];
+    let sizeLen = 1, mask = 0x80;
+    while (sizeLen <= 8 && !(sizeByte & mask)) { sizeLen++; mask >>= 1; }
+    return { sizeFieldStart, sizeLen, dataStart: sizeFieldStart + sizeLen };
+}
+
+function encodeVint(value, length) {
+    const buf = Buffer.alloc(length);
+    let remaining = BigInt(value);
+    for (let i = length - 1; i >= 1; i--) {
+        buf[i] = Number(remaining & 0xFFn);
+        remaining >>= 8n;
+    }
+    const marker = 1 << (8 - length);
+    buf[0] = marker | Number(remaining & BigInt(marker - 1));
+    return buf;
+}
+
+function patchSegmentSize(buf, sizeFieldStart, sizeLen, contentLength) {
+    const out = Buffer.from(buf);
+    encodeVint(contentLength, sizeLen).copy(out, sizeFieldStart);
+    return out;
+}
+
+// -------------------- Cues / SeekHead (pipeline MKV natif) --------------------
+function ebmlElem(id, payload) {
+    return Buffer.concat([id, Buffer.from([0x80 | payload.length]), payload]);
+}
+function fixedUInt(n, len = 8) {
+    const b = Buffer.alloc(len);
+    let v = n;
+    for (let i = len - 1; i >= 0 && v > 0; i--) { b[i] = v & 0xFF; v = Math.floor(v / 256); }
+    return b;
+}
+function readVint(buf, pos) {
+    const first = buf[pos];
+    let len = 1, mask = 0x80;
+    while (len <= 8 && !(first & mask)) { len++; mask >>= 1; }
+    let value = first & (mask - 1);
+    for (let i = 1; i < len; i++) value = value * 256 + buf[pos + i];
+    return { value, length: len };
+}
+function readElemHeader(buf, pos) {
+    const idFirst = buf[pos];
+    let idLen = 1, mask = 0x80;
+    while (idLen <= 4 && !(idFirst & mask)) { idLen++; mask >>= 1; }
+    const size = readVint(buf, pos + idLen);
+    return { dataStart: pos + idLen + size.length, dataSize: size.value };
+}
+
+function locateOriginalCues(sourceUrl, windowSize = 65536) {
+    return new Promise((resolve, reject) => {
+        const proto = sourceUrl.startsWith("https") ? require("https") : require("http");
+        proto.request(sourceUrl, { method: "HEAD" }, headRes => {
+            const totalSize = parseInt(headRes.headers["content-length"], 10);
+            if (!totalSize) return reject(new Error("Content-Length absent"));
+            const rangeStart = Math.max(0, totalSize - windowSize);
+            proto.get(sourceUrl, { headers: { Range: `bytes=${rangeStart}-${totalSize - 1}` } }, res => {
+                const chunks = [];
+                res.on("data", c => chunks.push(c));
+                res.on("end", () => {
+                    const buf = Buffer.concat(chunks);
+                    const idx = findBytes(buf, CUES_ID);
+                    if (idx === -1) return reject(new Error("Cues introuvables"));
+                    const { dataStart, dataSize } = readElemHeader(buf, idx);
+                    resolve({ offset: rangeStart + idx, length: (dataStart - idx) + dataSize });
+                });
+            }).on("error", reject);
+        }).end();
+    });
+}
+
+function buildSeekHead(cuesSegRelativePos) {
+    const seekId = ebmlElem(Buffer.from([0x53, 0xAB]), CUES_ID);
+    const seekPos = ebmlElem(Buffer.from([0x53, 0xAC]), fixedUInt(cuesSegRelativePos));
+    const seekEntry = ebmlElem(Buffer.from([0x4D, 0xBB]), Buffer.concat([seekId, seekPos]));
+    return ebmlElem(Buffer.from([0x11, 0x4D, 0x9B, 0x74]), seekEntry);
+}
+
+function findSegmentDataStart(header) {
+    const SEGMENT_ID = Buffer.from([0x18, 0x53, 0x80, 0x67]);
+    const idx = findBytes(header, SEGMENT_ID);
+    if (idx === -1) throw new Error("Segment introuvable");
+    const sizeByte = header[idx + 4];
+    let sizeLen = 1, mask = 0x80;
+    while (sizeLen <= 8 && !(sizeByte & mask)) { sizeLen++; mask >>= 1; }
+    return idx + 4 + sizeLen;
+}
+
+// -------------------- Construction meta MKV natif --------------------
+const cache = new Map();
+
+async function getOrBuildMeta(sourceUrl) {
+    if (cache.has(sourceUrl)) return cache.get(sourceUrl);
+
+    const [duration, rawHeader, cuesInfo] = await Promise.all([
+        ffprobeDuration(sourceUrl),
+        captureHeader(sourceUrl),
+        locateOriginalCues(sourceUrl)
+    ]);
+
+    const rawPrefix = patchDuration(rawHeader, duration);
+    const segInfo = locateSegmentSizeField(rawPrefix);
+    const segmentDataOffset = findSegmentDataStart(rawPrefix);
+
+    const clusterRegionSize = Math.round(((SD_VIDEO_KBPS + SD_AUDIO_KBPS) * 1000 / 8) * duration);
+    const seekHeadLen = buildSeekHead(0).length;
+
+    const prefixEnd = rawPrefix.length + seekHeadLen;
+    const cuesStart = prefixEnd + clusterRegionSize;
+    const cuesSegRelativePos = cuesStart - segmentDataOffset;
+
+    const seekHead = buildSeekHead(cuesSegRelativePos);
+    let prefix = Buffer.concat([
+        rawPrefix.subarray(0, segmentDataOffset),
+        seekHead,
+        rawPrefix.subarray(segmentDataOffset)
+    ]);
+
+    const virtualSize = cuesStart + cuesInfo.length;
+
+    const segmentContentLength = virtualSize - segmentDataOffset;
+    prefix = patchSegmentSize(prefix, segInfo.sizeFieldStart, segInfo.sizeLen, segmentContentLength);
+
+    const meta = {
+        prefix, prefixEnd, cuesStart, virtualSize, duration, clusterRegionSize,
+        originalCuesOffset: cuesInfo.offset, originalCuesLength: cuesInfo.length
+    };
+    cache.set(sourceUrl, meta);
+    log("META", sourceUrl, `prefixEnd=${prefixEnd} cuesStart=${cuesStart} virtualSize=${virtualSize}`);
+    return meta;
+}
+
+function rangeToTimestamp(position, meta) {
+    if (position <= meta.prefixEnd) return 0;
+    const clusterOffset = position - meta.prefixEnd;
+    const ratio = Math.min(1, Math.max(0, clusterOffset / meta.clusterRegionSize));
+    return ratio * meta.duration;
+}
+
+// -------------------- Sessions ffmpeg actives --------------------
+const activeSessions = new Map();
+
+function killSession(key) {
+    return new Promise(resolve => {
+        const s = activeSessions.get(key);
+        if (!s) return resolve();
+        s.once("close", resolve);
+        try { s.kill("SIGKILL"); } catch { resolve(); }
+        activeSessions.delete(key);
+    });
+}
+
+function sessionLimitReached() {
+    return MAX_CONCURRENT_SESSIONS > 0 && activeSessions.size >= MAX_CONCURRENT_SESSIONS;
+}
+
+// -------------------- ffmpeg live (zone Cluster, pipeline MKV natif) --------------------
+async function startFFmpegLive(sourceUrl, timestamp, clientKey, res) {
+    if (activeSessions.has(clientKey)) {
+        log("FFMPEG RELANCE", `client=${clientKey}`, `nouveau timestamp=${timestamp.toFixed(3)}s`);
+    }
+    await killSession(clientKey);
+
     const args = [
-        "-loglevel", FFMPEG_CONFIG.loglevel,
-        "-nostdin"
+        "-hide_banner", "-loglevel", "warning",
+        "-probesize", "200000",
+        "-analyzeduration", "200000",
+        "-ss", timestamp.toFixed(3),
+        "-i", sourceUrl,
+        "-map", "0:v:0", "-map", "0:a?",
+        "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
+        "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
+        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`,
+        "-output_ts_offset", timestamp.toFixed(3),
+        "-f", "matroska", "pipe:1"
     ];
 
-    // Arguments d'entrée additionnels (ex: -fflags nobuffer -flags low_delay)
-    if (FFMPEG_CONFIG.extraInputArgs.trim() !== "") {
-        args.push(...FFMPEG_CONFIG.extraInputArgs.trim().split(/\s+/));
-    }
+    log("FFMPEG", args.join(" "));
+    const ff = spawn(FFMPEG, args);
+    activeSessions.set(clientKey, ff);
 
-    args.push(
+    let buffered = Buffer.alloc(0), clusterFound = false;
+    ff.stdout.on("data", chunk => {
+        if (clusterFound) { res.write(chunk); return; }
+        buffered = Buffer.concat([buffered, chunk]);
+        const idx = findBytes(buffered, CLUSTER_ID);
+        if (idx !== -1) {
+            clusterFound = true;
+            res.write(buffered.subarray(idx));
+            buffered = null;
+        } else if (buffered.length > 5 * 1024 * 1024) {
+            ff.kill("SIGKILL");
+            res.destroy(new Error("Cluster introuvable"));
+        }
+    });
+    ff.stderr.on("data", d => { const t = d.toString().trim(); if (t) log("FFMPEG ERR", t); });
+    ff.on("close", () => { activeSessions.delete(clientKey); if (!res.destroyed) res.end(); });
+    ff.on("error", e => { log("FFMPEG SPAWN ERR", e.message); if (!res.destroyed) res.destroy(e); });
+
+    res.on("close", () => killSession(clientKey));
+    return ff;
+}
+
+// -------------------- Détection résolution source --------------------
+const formatCache = new Map();
+
+function getOrProbeFormat(sourceUrl) {
+    if (formatCache.has(sourceUrl)) return formatCache.get(sourceUrl);
+    const p = new Promise((resolve, reject) => {
+        const proc = spawn(FFPROBE, [
+            "-v", "error",
+            "-probesize", "5000000",
+            "-analyzeduration", "5000000",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height",
+            "-of", "csv=p=0",
+            sourceUrl
+        ]);
+        let out = "";
+        proc.stdout.on("data", d => out += d);
+        proc.on("close", code => {
+            const [w, h] = out.trim().split(",").map(Number);
+            if (code === 0 && w && h) resolve({ width: w, height: h });
+            else reject(new Error("résolution illisible"));
+        });
+        proc.on("error", reject);
+    });
+    formatCache.set(sourceUrl, p);
+    return p;
+}
+
+// -------------------- Proxy transparent (source déjà SD) --------------------
+function proxyTransparent(req, res, sourceUrl) {
+    const proto = sourceUrl.startsWith("https") ? require("https") : require("http");
+    const headers = {};
+    if (req.headers.range) headers.Range = req.headers.range;
+    proto.get(sourceUrl, { headers }, up => {
+        res.writeHead(up.statusCode, up.headers);
+        up.pipe(res);
+    }).on("error", e => { log("PROXY ERROR", e.message); if (!res.destroyed) res.destroy(e); });
+}
+
+// -------------------- Réencodage générique (non-MKV natif, live, etc.) --------------------
+// outputFmt : "ts" ou "mkv" -> choisit le conteneur de sortie ffmpeg.
+function handleGenericReencode(req, res, sourceUrl, id, outputFmt) {
+    log(id, "GENERIC REENCODE START", sourceUrl, `outputFmt=${outputFmt}`);
+
+    const clientKey = req.socket.remoteAddress + ":" + req.socket.remotePort;
+    if (sessionLimitReached()) { res.writeHead(503); res.end(); return; }
+    if (activeSessions.has(clientKey)) {
+        log(id, "FFMPEG RELANCE (generic)", `client=${clientKey}`);
+    }
+    killSession(clientKey);
+
+    const isTs = outputFmt === "ts";
+    const contentType = isTs ? "video/mp2t" : "video/x-matroska";
+    res.writeHead(200, { "Content-Type": contentType, "Cache-Control": "no-cache" });
+/*
+    const args = [
+        "-hide_banner", "-loglevel", "warning",
+        "-err_detect", "ignore_err",
+        "-fflags", "+discardcorrupt+genpts",
+        "-avoid_negative_ts", "make_zero",
         "-i", sourceUrl,
-        "-vf", `scale=${FFMPEG_CONFIG.scale}`,
-        "-c:v", "libx264",
-        "-preset", FFMPEG_CONFIG.preset,
-        "-tune", FFMPEG_CONFIG.tune,
-        "-g", FFMPEG_CONFIG.gop,
-        "-b:v", FFMPEG_CONFIG.videoBitrate,
-        "-maxrate", FFMPEG_CONFIG.videoMaxrate,
-        "-bufsize", FFMPEG_CONFIG.videoBufsize,
-        "-c:a", FFMPEG_CONFIG.audioCodec,
-        "-b:a", FFMPEG_CONFIG.audioBitrate,
-        "-ar", FFMPEG_CONFIG.audioRate
-    );
+        "-map", "0:v:0", "-map", "0:a?",
+        "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
+        "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
+        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`,
+        "-f", isTs ? "mpegts" : "matroska", "pipe:1"
+    ]; */
+    const args = [
+        "-hide_banner", "-loglevel", "warning",
+        "-err_detect", "ignore_err",
+        "-fflags", "+discardcorrupt+genpts",
+        "-avoid_negative_ts", "make_zero",
+        "-i", sourceUrl,
+        "-map", "0:v:0", "-map", "0:a?",
+        "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
+        "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
+        "-g", "50", "-keyint_min", "25", "-sc_threshold", "0",
+        "-bf", "0", "-refs", "1",
+        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`,
+        "-f", isTs ? "mpegts" : "matroska", "pipe:1"
+    ];
+    log(id, "FFMPEG GENERIC ARGS", args.join(" "));
 
-    // Arguments de sortie additionnels avant le format final
-    if (FFMPEG_CONFIG.extraOutputArgs.trim() !== "") {
-        args.push(...FFMPEG_CONFIG.extraOutputArgs.trim().split(/\s+/));
-    }
-
-    args.push("-f", "mpegts", "pipe:1");
-
-    return args;
+    const ff = spawn(FFMPEG, args);
+    activeSessions.set(clientKey, ff);
+    ff.stdout.pipe(res);
+    ff.stderr.on("data", d => { const t = d.toString().trim(); if (t) log(id, "FFMPEG GENERIC ERR", t); });
+    ff.on("close", () => { activeSessions.delete(clientKey); if (!res.destroyed) res.end(); });
+    ff.on("error", e => { log(id, "FFMPEG GENERIC SPAWN ERR", e.message); if (!res.destroyed) res.destroy(e); });
+    res.on("close", () => killSession(clientKey));
 }
 
-function buildSourceUrl(req) {
-    const base = UPSTREAM_URL.replace(/\/+$/, "");       // enlève les / en fin
-    const path = req.originalUrl.replace(/^\/+/, "/");    // garantit un seul / au début
-    return `${base}${path}`;
+// -------------------- Réencodage générique AVEC navigation (TS/fMP4, sans Cues) --------------------
+// Utilisé quand on veut la navigation sur un format non-MKV (ex: sortie TS avec -ss dynamique).
+async function getOrBuildSeekableMeta(sourceUrl) {
+    if (cache.has(sourceUrl)) return cache.get(sourceUrl);
+    const duration = await ffprobeDuration(sourceUrl);
+    const virtualSize = Math.round(((SD_VIDEO_KBPS + SD_AUDIO_KBPS) * 1000 / 8) * duration);
+    const meta = { duration, virtualSize };
+    cache.set(sourceUrl, meta);
+    log("SEEKABLE META", sourceUrl, `duration=${duration} virtualSize=${virtualSize}`);
+    return meta;
 }
 
-// =====================================================================
-// Relais simple (pass-through) pour tout ce qui n'est pas un flux vidéo
-// à réencoder : images, logos, get.php, token, etc.
-// Aucune limite de activeStreams ici, aucun ffmpeg.
-// =====================================================================
-function proxyPassthrough(req, res, sourceUrl, reqId) {
-    const startTime = Date.now();
-    const client = sourceUrl.startsWith("https") ? https : http;
+function startSeekableFFmpeg(sourceUrl, timestamp, outputFmt, clientKey, res, id) {
+    if (activeSessions.has(clientKey)) {
+        log(id, "FFMPEG RELANCE (seekable)", `client=${clientKey}`, `nouveau timestamp=${timestamp.toFixed(3)}s`);
+    }
+    killSession(clientKey);
+    const t0 = Date.now();
+    const isTs = outputFmt === "ts";
 
-    console.log(`[#${reqId}] [PASSTHROUGH] Relais direct (sans ffmpeg) vers ${sourceUrl}`);
+    const args = [
+        "-hide_banner", "-loglevel", "warning",
+        "-probesize", "200000", "-analyzeduration", "200000",
+        "-ss", timestamp.toFixed(3),
+        "-i", sourceUrl,
+        "-map", "0:v:0", "-map", "0:a?",
+        "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
+        "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
+        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`,
+        "-output_ts_offset", timestamp.toFixed(3),
+        "-f", isTs ? "mpegts" : "matroska", "pipe:1"
+    ];
+    log(id, "SEEKABLE FFMPEG START", `fmt=${outputFmt}`, `ts=${timestamp.toFixed(1)}s`);
+    log(id, "SEEKABLE FFMPEG ARGS", args.join(" "));
 
-    let bytesRelayed = 0;
-    let warnedLikelyVideo = false;
+    const ff = spawn(FFMPEG, args);
+    activeSessions.set(clientKey, ff);
 
-    const upstreamReq = client.get(sourceUrl, (upstreamRes) => {
-        const contentType = upstreamRes.headers["content-type"] || "";
-        console.log(`[#${reqId}] [PASSTHROUGH] Statut upstream=${upstreamRes.statusCode} Content-Type=${contentType}`);
-
-        // --- Alerte si ça ressemble à un flux vidéo/audio passé sans réencodage ---
-        if (/video|mpegurl|mp2t|octet-stream/i.test(contentType)) {
-            console.warn(`[#${reqId}] [PASSTHROUGH][ALERTE] Content-Type="${contentType}" ressemble à un flux MEDIA envoyé SANS réencodage ! URL=${sourceUrl}`);
+    let firstByte = false;
+    ff.stdout.on("data", chunk => {
+        if (!firstByte) {
+            firstByte = true;
+            log(id, "SEEKABLE FIRST BYTES", `t=${Date.now() - t0}ms`);
         }
-
-        res.writeHead(upstreamRes.statusCode, upstreamRes.headers);
-        upstreamRes.pipe(res);
-
-        upstreamRes.on("data", (chunk) => {
-            bytesRelayed += chunk.length;
-            // --- Si le volume dépasse 2 Mo, ce n'est très probablement plus une simple image ---
-            if (!warnedLikelyVideo && bytesRelayed > 2 * 1024 * 1024) {
-                warnedLikelyVideo = true;
-                console.warn(`[#${reqId}] [PASSTHROUGH][ALERTE] Plus de 2 Mo relayés sans réencodage, probablement un flux vidéo mal détecté ! URL=${sourceUrl}`);
-            }
-        });
-
-        upstreamRes.on("end", () => {
-            const duration = Date.now() - startTime;
-            console.log(`[#${reqId}] [PASSTHROUGH] Terminé, durée=${duration}ms octets_relayés=${bytesRelayed}`);
-        });
+        res.write(chunk);
     });
-
-    upstreamReq.on("error", (err) => {
-        console.error(`[#${reqId}] [PASSTHROUGH ERROR] ${err.message}`);
-        if (!res.headersSent) {
-            res.status(502).send("Erreur relais upstream");
-        } else {
-            res.end();
-        }
+    ff.stderr.on("data", d => { const t = d.toString().trim(); if (t) log(id, "SEEKABLE FFMPEG ERR", t); });
+    ff.on("close", (code, signal) => {
+        log(id, "SEEKABLE FFMPEG CLOSE", `code=${code}`, `signal=${signal}`, `duree=${Date.now() - t0}ms`);
+        activeSessions.delete(clientKey);
+        if (!res.destroyed) res.end();
     });
-
-    req.on("close", () => {
-        const duration = Date.now() - startTime;
-        console.log(`[#${reqId}] [PASSTHROUGH] Connexion fermée par le client, durée=${duration}ms octets_relayés=${bytesRelayed}`);
-        upstreamReq.destroy();
-    });
+    ff.on("error", e => { log(id, "SEEKABLE FFMPEG SPAWN ERR", e.message); if (!res.destroyed) res.destroy(e); });
+    res.on("close", () => killSession(clientKey));
+    return ff;
 }
 
-// =====================================================================
-// Réencodage ffmpeg pour les vrais flux vidéo uniquement
-// =====================================================================
-function proxyTranscode(req, res, sourceUrl, reqId) {
-    const startTime = Date.now();
-
-    // --- Vérification de la limite de flux concurrents (seulement pour la transcodage) ---
-    if (activeStreams >= MAX_STREAMS) {
-        console.warn(`[#${reqId}] [REJECTED] Limite de flux atteinte (${activeStreams}/${MAX_STREAMS})`);
-        return res.status(503).send("Maximum streams reached");
-    }
-
-    activeStreams++;
-    console.log(`[#${reqId}] [CONNECT] ${sourceUrl} - Active streams: ${activeStreams}/${MAX_STREAMS}`);
-
-    res.setHeader("Content-Type", "video/mp2t");
-    res.setHeader("Cache-Control", "no-cache");
-    res.setHeader("Connection", "keep-alive");
-
-    const ffmpegArgs = buildFfmpegArgs(sourceUrl);
-
-    console.log(`[#${reqId}] [FFMPEG] Commande: ffmpeg ${ffmpegArgs.join(" ")}`);
-
-    const ffmpeg = spawn("ffmpeg", ffmpegArgs);
-
-    let ffmpegStarted = false;
-    let bytesSent = 0;
-
-    ffmpeg.stdout.on("data", (chunk) => {
-        if (!ffmpegStarted) {
-            ffmpegStarted = true;
-            console.log(`[#${reqId}] [FFMPEG] Premier octet reçu de ffmpeg après ${Date.now() - startTime}ms`);
-        }
-        bytesSent += chunk.length;
-    });
-
-    ffmpeg.stdout.pipe(res);
-
-    ffmpeg.stderr.on("data", (data) => {
-        console.log(`[#${reqId}] [FFMPEG-STDERR] ${data.toString().trim()}`);
-    });
-
-    ffmpeg.on("error", (err) => {
-        console.error(`[#${reqId}] [FFMPEG SPAWN ERROR] Impossible de démarrer ffmpeg: ${err.message}`);
-        if (!res.headersSent) {
-            res.status(500).send("Impossible de démarrer ffmpeg");
-        }
-        cleanup("ffmpeg-spawn-error");
-    });
-
-    ffmpeg.on("exit", (code, signal) => {
-        const duration = Date.now() - startTime;
-        console.log(
-            `[#${reqId}] [FFMPEG EXIT] code=${code} signal=${signal} durée=${duration}ms octets_envoyés=${bytesSent}`
-        );
-        if (code !== 0 && code !== null) {
-            console.warn(`[#${reqId}] [FFMPEG EXIT] Code de sortie non-zéro, vérifier stderr ci-dessus`);
-        }
-        if (!res.writableEnded) {
-            res.end();
-        }
-        cleanup("ffmpeg-exit");
-    });
-
-    res.on("error", (err) => {
-        console.error(`[#${reqId}] [RESPONSE ERROR] ${err.message}`);
-        cleanup("response-error");
-    });
-
-    let cleaned = false;
-    function cleanup(reason) {
-        if (cleaned) return;
-        cleaned = true;
-
-        if (ffmpeg && !ffmpeg.killed) {
-            ffmpeg.kill("SIGKILL");
-        }
-        activeStreams = Math.max(0, activeStreams - 1);
-        const duration = Date.now() - startTime;
-        console.log(
-            `[#${reqId}] [DISCONNECT] ${sourceUrl} - raison=${reason} durée=${duration}ms octets_envoyés=${bytesSent} - Active streams: ${activeStreams}/${MAX_STREAMS}`
-        );
-    }
-
-    req.on("close", () => cleanup("client-closed"));
-    res.on("close", () => cleanup("response-closed"));
+// -------------------- HTTP --------------------
+function parseRange(h) {
+    if (!h) return null;
+    const m = /^bytes=(\d+)-(\d*)$/i.exec(h.trim());
+    if (!m) return null;
+    return { start: Number(m[1]), end: m[2] ? Number(m[2]) : null };
 }
 
-// =====================================================================
-// Route principale : bifurcation selon le type d'URL
-// =====================================================================
-app.get("*", (req, res) => {
-    const reqId = ++requestCounter;
-    const sourceUrl = buildSourceUrl(req);
-
-    console.log(`[#${reqId}] [REQUEST] Méthode=${req.method} URL demandée=${req.originalUrl}`);
-    console.log(`[#${reqId}] [REQUEST] URL upstream construite=${sourceUrl}`);
-
-    if (isVideoStream(req.originalUrl)) {
-        console.log(`[#${reqId}] [ROUTAGE] -> transcodage ffmpeg (flux vidéo détecté)`);
-        proxyTranscode(req, res, sourceUrl, reqId);
-    } else {
-        console.log(`[#${reqId}] [ROUTAGE] -> relais direct (ressource non-vidéo)`);
-        proxyPassthrough(req, res, sourceUrl, reqId);
-    }
+const server = http.createServer((req, res) => {
+    handleConnection(req, res).catch(e => {
+        const id = res._reqId || "REQ-UNKNOWN";
+        log(id, "UNCAUGHT ERROR", e.message, e.stack);
+        if (!res.headersSent) res.writeHead(500);
+        if (!res.destroyed) res.end();
+    });
 });
 
-app.listen(PORT, () => {
-    console.log(`[STARTUP] Serveur en écoute sur le port ${PORT}`);
-    console.log(`[STARTUP] UPSTREAM_URL=${UPSTREAM_URL}`);
-    console.log(`[STARTUP] MAX_STREAMS=${MAX_STREAMS}`);
-    console.log(`[STARTUP] VIDEO_PATH_PATTERN=${VIDEO_PATH_PATTERN} (regex active: ${videoPathRegex})`);
-    console.log(`[STARTUP] FFMPEG_CONFIG=${JSON.stringify(FFMPEG_CONFIG)}`);
+async function handleConnection(req, res) {
+    const id = "REQ-" + Math.random().toString(16).slice(2, 8).toUpperCase();
+    res._reqId = id;
+    log(id, req.method, req.url, "from", req.socket.remoteAddress);
+
+    let sourceUrl;
+    try { sourceUrl = buildSourceUrl(req.url); }
+    catch (e) { res.writeHead(400); res.end(); return; }
+    log(id, "SOURCE URL", sourceUrl);
+
+    const urlObj = new URL(req.url, "http://x");
+    const ext = getExtension(req.url);
+
+    // -------- Extension non gérée --------
+    if (!HANDLED_EXTENSIONS.includes(ext)) {
+        log(id, "EXTENSION NON GEREE", ext);
+        res.writeHead(415);
+        res.end();
+        return;
+    }
+
+    // -------- Override manuel de test : ?fmt=ts ou ?fmt=mkv --------
+    const forcedFmt = urlObj.searchParams.get("fmt");
+
+    const isLive = LIVE_EXTENSIONS.includes(ext);
+    const isMkvWithoutNativePipeline = ext === "mkv" && !MKV_NATIVE_PIPELINE;
+    const wantsTsOutput = forcedFmt
+        ? forcedFmt === "ts"
+        : (CONVERT_TO_TS.includes(ext) || isLive || isMkvWithoutNativePipeline);
+
+    // -------- Détection résolution (sautée pour les flux live) --------
+    let format = null;
+    if (!isLive) {
+        try {
+            format = await getOrProbeFormat(sourceUrl);
+            log(id, "PROBE RESOLUTION", JSON.stringify(format));
+        } catch (e) {
+            log(id, "PROBE ERROR (fallback HD)", e.message);
+        }
+    }
+
+    if (format && format.height && format.height <= SD_HEIGHT) {
+        return proxyTransparent(req, res, sourceUrl);
+    }
+
+    // -------- Pipeline MKV natif (header dynamique + Cues/SeekHead) --------
+    if (ext === "mkv" && MKV_NATIVE_PIPELINE && !forcedFmt) {
+        let meta;
+        try { meta = await getOrBuildMeta(sourceUrl); }
+        catch (e) { log(id, "META ERROR", e.message); res.writeHead(502); res.end(); return; }
+
+        const range = parseRange(req.headers.range);
+        const start = range ? range.start : 0;
+        const end = range ? range.end : null;
+        const clientKey = req.socket.remoteAddress + ":" + req.socket.remotePort;
+
+        // 1) Zone prefix (header réel dynamique)
+        if (start < meta.prefixEnd) {
+            if (end !== null && end < meta.prefixEnd) {
+                const slice = meta.prefix.subarray(start, end + 1);
+                res.writeHead(206, {
+                    "Content-Type": "video/x-matroska", "Accept-Ranges": "bytes",
+                    "Content-Range": `bytes ${start}-${end}/${meta.virtualSize}`,
+                    "Content-Length": slice.length
+                });
+                res.end(slice);
+                return;
+            }
+            res.writeHead(206, {
+                "Content-Type": "video/x-matroska", "Accept-Ranges": "bytes",
+                "Content-Range": `bytes ${start}-${meta.virtualSize - 1}/${meta.virtualSize}`,
+                "Cache-Control": "no-cache", "Transfer-Encoding": "chunked"
+            });
+            res.write(meta.prefix.subarray(start));
+            startFFmpegLive(sourceUrl, rangeToTimestamp(start, meta), clientKey, res);
+            return;
+        }
+
+        // 2) Zone Cues -> proxy transparent vers l'original
+        if (start >= meta.cuesStart) {
+            const relOffset = start - meta.cuesStart;
+            const absStart = meta.originalCuesOffset + relOffset;
+            const absEnd = meta.originalCuesOffset + meta.originalCuesLength - 1;
+            const e = end !== null ? Math.min(meta.originalCuesOffset + (end - meta.cuesStart), absEnd) : absEnd;
+
+            log(id, "CUES -> original", `bytes=${absStart}-${e}`);
+            res.writeHead(206, {
+                "Content-Type": "video/x-matroska", "Accept-Ranges": "bytes",
+                "Content-Range": `bytes ${start}-${start + (e - absStart)}/${meta.virtualSize}`,
+                "Content-Length": e - absStart + 1
+            });
+            const proto = sourceUrl.startsWith("https") ? require("https") : require("http");
+            proto.get(sourceUrl, { headers: { Range: `bytes=${absStart}-${e}` } }, up => up.pipe(res))
+                 .on("error", err => { log(id, "CUES proxy error", err.message); res.destroy(err); });
+            return;
+        }
+
+        // 3) Zone Cluster (transcodage réel)
+        const timestamp = rangeToTimestamp(start, meta);
+        log(id, "SEEK ->", timestamp.toFixed(1), "s (byte", start, ")");
+        res.writeHead(206, {
+            "Content-Type": "video/x-matroska", "Accept-Ranges": "bytes",
+            "Content-Range": `bytes ${start}-${meta.virtualSize - 1}/${meta.virtualSize}`,
+            "Cache-Control": "no-cache", "Transfer-Encoding": "chunked"
+        });
+        startFFmpegLive(sourceUrl, timestamp, clientKey, res);
+        return;
+    }
+
+    // -------- Flux live (ex: .ts) : réencodage direct sans navigation --------
+    if (isLive) {
+        return handleGenericReencode(req, res, sourceUrl, id, wantsTsOutput ? "ts" : "mkv");
+    }
+
+    // -------- Autres formats HD (mp4, avi, mov, webm, ou mkv si MKV_NATIVE_PIPELINE=false) --------
+    // Navigation simple par -ss, sans Cues/SeekHead, format de sortie selon CONVERT_TO_TS.
+    let seekMeta;
+    try { seekMeta = await getOrBuildSeekableMeta(sourceUrl); }
+    catch (e) { log(id, "SEEKABLE META ERROR", e.message); res.writeHead(502); res.end(); return; }
+
+    const range = parseRange(req.headers.range);
+    const start = range ? range.start : 0;
+    const timestamp = start > 0 ? Math.min(1, start / seekMeta.virtualSize) * seekMeta.duration : 0;
+    const clientKey = req.socket.remoteAddress + ":" + req.socket.remotePort;
+    const outFmt = wantsTsOutput ? "ts" : "mkv";
+    const contentType = outFmt === "ts" ? "video/mp2t" : "video/x-matroska";
+
+    if (sessionLimitReached()) { res.writeHead(503); res.end(); return; }
+
+    res.writeHead(range ? 206 : 200, {
+        "Content-Type": contentType,
+        "Accept-Ranges": "bytes",
+        ...(range ? { "Content-Range": `bytes ${start}-${seekMeta.virtualSize - 1}/${seekMeta.virtualSize}` } : {}),
+        "Cache-Control": "no-cache"
+    });
+
+    log(id, "SEEK ->", `${timestamp.toFixed(1)}s (byte ${start})`, `outFmt=${outFmt}`);
+    startSeekableFFmpeg(sourceUrl, timestamp, outFmt, clientKey, res, id);
+}
+
+server.listen(LISTEN_PORT, "0.0.0.0", () => {
+    log("LISTEN", LISTEN_PORT);
+    log("CONFIG", JSON.stringify({
+        HANDLED_EXTENSIONS, CONVERT_TO_TS, LIVE_EXTENSIONS,
+        MKV_NATIVE_PIPELINE, MAX_CONCURRENT_SESSIONS,
+        SD_WIDTH, SD_HEIGHT, SD_VIDEO_KBPS, SD_AUDIO_KBPS
+    }));
 });
