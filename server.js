@@ -11,6 +11,32 @@ const SD_HEIGHT = Number(process.env.SD_HEIGHT || 576);
 const SD_VIDEO_KBPS = Number(process.env.SD_VIDEO_KBPS || 1500);
 const SD_AUDIO_KBPS = Number(process.env.SD_AUDIO_KBPS || 128);
 
+// -------------------- Mode copie (correction/stabilisation sans réencodage) --------------------
+// COPY_MODE=true : le flux n'est plus réencodé (-c copy), seulement corrigé (timestamps, paquets corrompus).
+const COPY_MODE = (process.env.COPY_MODE || "false").toLowerCase() === "true";
+
+// Corrections de flux (options d'entrée)
+const FIX_IN = ["-err_detect", "ignore_err", "-fflags", "+discardcorrupt+genpts",
+                "-avoid_negative_ts", "make_zero"];
+
+// Codecs : copie sans réencodage, ou réencodage SD
+function codecArgs() {
+    if (COPY_MODE) return ["-c", "copy", "-max_interleave_delta", "0"];
+    return [
+        "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
+        "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
+        "-g", "50", "-keyint_min", "25", "-sc_threshold", "0", "-bf", "0", "-refs", "1",
+        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`
+    ];
+}
+
+// Options du conteneur de sortie
+function muxArgs(isTs) {
+    return isTs
+        ? ["-f", "mpegts", ...(COPY_MODE ? ["-mpegts_flags", "+resend_headers", "-muxdelay", "0"] : [])]
+        : ["-f", "matroska"];
+}
+
 // -------------------- Configuration routage par extension --------------------
 // Extensions traitées par le proxy (sinon 415 Unsupported Media Type)
 const HANDLED_EXTENSIONS = (process.env.HANDLED_EXTENSIONS || "mkv,mp4,avi,mov,webm,ts")
@@ -352,7 +378,7 @@ function proxyTransparent(req, res, sourceUrl) {
 // -------------------- Réencodage générique (non-MKV natif, live, etc.) --------------------
 // outputFmt : "ts" ou "mkv" -> choisit le conteneur de sortie ffmpeg.
 function handleGenericReencode(req, res, sourceUrl, id, outputFmt) {
-    log(id, "GENERIC REENCODE START", sourceUrl, `outputFmt=${outputFmt}`);
+    log(id, "GENERIC REENCODE START", sourceUrl, `outputFmt=${outputFmt}`, `copy=${COPY_MODE}`);
 
     const clientKey = req.socket.remoteAddress + ":" + req.socket.remotePort;
     if (sessionLimitReached()) { res.writeHead(503); res.end(); return; }
@@ -364,32 +390,14 @@ function handleGenericReencode(req, res, sourceUrl, id, outputFmt) {
     const isTs = outputFmt === "ts";
     const contentType = isTs ? "video/mp2t" : "video/x-matroska";
     res.writeHead(200, { "Content-Type": contentType, "Cache-Control": "no-cache" });
-/*
+
     const args = [
         "-hide_banner", "-loglevel", "warning",
-        "-err_detect", "ignore_err",
-        "-fflags", "+discardcorrupt+genpts",
-        "-avoid_negative_ts", "make_zero",
+        ...FIX_IN,
         "-i", sourceUrl,
         "-map", "0:v:0", "-map", "0:a?",
-        "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
-        "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
-        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`,
-        "-f", isTs ? "mpegts" : "matroska", "pipe:1"
-    ]; */
-    const args = [
-        "-hide_banner", "-loglevel", "warning",
-        "-err_detect", "ignore_err",
-        "-fflags", "+discardcorrupt+genpts",
-        "-avoid_negative_ts", "make_zero",
-        "-i", sourceUrl,
-        "-map", "0:v:0", "-map", "0:a?",
-        "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
-        "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
-        "-g", "50", "-keyint_min", "25", "-sc_threshold", "0",
-        "-bf", "0", "-refs", "1",
-        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`,
-        "-f", isTs ? "mpegts" : "matroska", "pipe:1"
+        ...codecArgs(),
+        ...muxArgs(isTs), "pipe:1"
     ];
     log(id, "FFMPEG GENERIC ARGS", args.join(" "));
 
@@ -407,7 +415,19 @@ function handleGenericReencode(req, res, sourceUrl, id, outputFmt) {
 async function getOrBuildSeekableMeta(sourceUrl) {
     if (cache.has(sourceUrl)) return cache.get(sourceUrl);
     const duration = await ffprobeDuration(sourceUrl);
-    const virtualSize = Math.round(((SD_VIDEO_KBPS + SD_AUDIO_KBPS) * 1000 / 8) * duration);
+    let virtualSize = Math.round(((SD_VIDEO_KBPS + SD_AUDIO_KBPS) * 1000 / 8) * duration);
+
+    // En mode copie, la taille virtuelle = taille du fichier source (plus fiable qu'une estimation par débit)
+    if (COPY_MODE) {
+        const size = await new Promise(resolve => {
+            const proto = sourceUrl.startsWith("https") ? require("https") : require("http");
+            proto.request(sourceUrl, { method: "HEAD" }, r => resolve(parseInt(r.headers["content-length"], 10) || 0))
+                 .on("error", () => resolve(0))
+                 .end();
+        });
+        if (size) virtualSize = size;
+    }
+
     const meta = { duration, virtualSize };
     cache.set(sourceUrl, meta);
     log("SEEKABLE META", sourceUrl, `duration=${duration} virtualSize=${virtualSize}`);
@@ -424,17 +444,16 @@ function startSeekableFFmpeg(sourceUrl, timestamp, outputFmt, clientKey, res, id
 
     const args = [
         "-hide_banner", "-loglevel", "warning",
-        "-probesize", "200000", "-analyzeduration", "200000",
+        "-probesize", "5000000", "-analyzeduration", "5000000",
         "-ss", timestamp.toFixed(3),
+        ...FIX_IN,
         "-i", sourceUrl,
         "-map", "0:v:0", "-map", "0:a?",
-        "-vf", `scale=${SD_WIDTH}:${SD_HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2`,
-        "-c:v", "libx264", "-preset", "superfast", "-b:v", `${SD_VIDEO_KBPS}k`,
-        "-c:a", "aac", "-b:a", `${SD_AUDIO_KBPS}k`,
-        "-output_ts_offset", timestamp.toFixed(3),
-        "-f", isTs ? "mpegts" : "matroska", "pipe:1"
+        ...codecArgs(),
+        ...(COPY_MODE ? [] : ["-output_ts_offset", timestamp.toFixed(3)]),
+        ...muxArgs(isTs), "pipe:1"
     ];
-    log(id, "SEEKABLE FFMPEG START", `fmt=${outputFmt}`, `ts=${timestamp.toFixed(1)}s`);
+    log(id, "SEEKABLE FFMPEG START", `fmt=${outputFmt}`, `ts=${timestamp.toFixed(1)}s`, `copy=${COPY_MODE}`);
     log(id, "SEEKABLE FFMPEG ARGS", args.join(" "));
 
     const ff = spawn(FFMPEG, args);
@@ -504,11 +523,11 @@ async function handleConnection(req, res) {
     const isMkvWithoutNativePipeline = ext === "mkv" && !MKV_NATIVE_PIPELINE;
     const wantsTsOutput = forcedFmt
         ? forcedFmt === "ts"
-        : (CONVERT_TO_TS.includes(ext) || isLive || isMkvWithoutNativePipeline);
+        : (CONVERT_TO_TS.includes(ext) || isLive || isMkvWithoutNativePipeline || (COPY_MODE && ext === "mkv"));
 
-    // -------- Détection résolution (sautée pour les flux live) --------
+    // -------- Détection résolution (sautée pour les flux live et en mode copie) --------
     let format = null;
-    if (!isLive) {
+    if (!isLive && !COPY_MODE) {
         try {
             format = await getOrProbeFormat(sourceUrl);
             log(id, "PROBE RESOLUTION", JSON.stringify(format));
@@ -517,12 +536,12 @@ async function handleConnection(req, res) {
         }
     }
 
-    if (format && format.height && format.height <= SD_HEIGHT) {
+    if (!COPY_MODE && format && format.height && format.height <= SD_HEIGHT) {
         return proxyTransparent(req, res, sourceUrl);
     }
 
     // -------- Pipeline MKV natif (header dynamique + Cues/SeekHead) --------
-    if (ext === "mkv" && MKV_NATIVE_PIPELINE && !forcedFmt) {
+    if (ext === "mkv" && MKV_NATIVE_PIPELINE && !COPY_MODE && !forcedFmt) {
         let meta;
         try { meta = await getOrBuildMeta(sourceUrl); }
         catch (e) { log(id, "META ERROR", e.message); res.writeHead(502); res.end(); return; }
@@ -585,12 +604,12 @@ async function handleConnection(req, res) {
         return;
     }
 
-    // -------- Flux live (ex: .ts) : réencodage direct sans navigation --------
+    // -------- Flux live (ex: .ts) : traitement direct sans navigation --------
     if (isLive) {
         return handleGenericReencode(req, res, sourceUrl, id, wantsTsOutput ? "ts" : "mkv");
     }
 
-    // -------- Autres formats HD (mp4, avi, mov, webm, ou mkv si MKV_NATIVE_PIPELINE=false) --------
+    // -------- Autres formats (mp4, avi, mov, webm, ou mkv si pipeline natif désactivé / mode copie) --------
     // Navigation simple par -ss, sans Cues/SeekHead, format de sortie selon CONVERT_TO_TS.
     let seekMeta;
     try { seekMeta = await getOrBuildSeekableMeta(sourceUrl); }
@@ -620,7 +639,7 @@ server.listen(LISTEN_PORT, "0.0.0.0", () => {
     log("LISTEN", LISTEN_PORT);
     log("CONFIG", JSON.stringify({
         HANDLED_EXTENSIONS, CONVERT_TO_TS, LIVE_EXTENSIONS,
-        MKV_NATIVE_PIPELINE, MAX_CONCURRENT_SESSIONS,
+        MKV_NATIVE_PIPELINE, MAX_CONCURRENT_SESSIONS, COPY_MODE,
         SD_WIDTH, SD_HEIGHT, SD_VIDEO_KBPS, SD_AUDIO_KBPS
     }));
 });
