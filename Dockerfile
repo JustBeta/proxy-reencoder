@@ -11,6 +11,7 @@ COPY package*.json ./
 RUN npm install --omit=dev
 
 COPY server.js .
+COPY correcteur.js .
 
 EXPOSE 3000
 
